@@ -20,7 +20,7 @@ from django.utils.translation import gettext_lazy as _
 
 from backend.constants import IP_PORT_DIVIDER
 from backend.db_meta.api.cluster_state import ClusterStateService
-from backend.db_meta.api.cluster_state.filters import build_state_filter_q
+from backend.db_meta.api.cluster_state.filters import filter_by_states
 from backend.db_meta.enums import ClusterEntryType, ClusterType, InstanceRole, MachineType
 from backend.db_meta.enums.comm import SystemTagEnum
 from backend.db_meta.models import (
@@ -584,11 +584,7 @@ class ListRetrieveResource(BaseListRetrieveResource, CommonExportQueryResourceMi
             ).distinct()
             return _cluster_queryset
 
-        def filter_state_func(_query_params, _cluster_queryset, _proxy_queryset, _storage_queryset):
-            """集群状态过滤 state__{key}[__gte|__lte]"""
-            return _cluster_queryset.filter(build_state_filter_q(cls.cluster_types, _query_params["state_filters"]))
-
-        inner_filter_func_map = {"instance": filter_instance_func, "state_filters": filter_state_func}
+        inner_filter_func_map = {"instance": filter_instance_func}
         filter_func_map = filter_func_map or {}
         filter_func_map.update(inner_filter_func_map)
 
@@ -598,6 +594,10 @@ class ListRetrieveResource(BaseListRetrieveResource, CommonExportQueryResourceMi
                 cluster_queryset = filter_func_map[params](
                     query_params, cluster_queryset, proxy_queryset, storage_queryset
                 )
+
+        # 集群状态过滤 state__{key}[__gte|__lte]，内存过滤的字段会读取当前范围内的集群，放在其他过滤条件之后
+        if query_params.get("state_filters"):
+            cluster_queryset = filter_by_states(cluster_queryset, cls.cluster_types, query_params["state_filters"])
 
         #  部署时间表头排序
         if query_params.get("ordering"):

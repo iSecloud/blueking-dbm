@@ -11,7 +11,7 @@ specific language governing permissions and limitations under the License.
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Set
 
-from django.db.models import Q, QuerySet
+from django.db.models import QuerySet
 from django.utils.translation import gettext_lazy as _
 
 from backend.db_meta.api.cluster_state.fields.base import NativeStateField
@@ -30,6 +30,7 @@ class RunningTicketField(NativeStateField):
     value_type = StateValueType.MULTI.value
     default_value = []
     filterable = True
+    memory_filter = False
     drilldown_type = DrillDownType.TICKET_LIST.value
 
     @classmethod
@@ -58,9 +59,9 @@ class RunningTicketField(NativeStateField):
             for cluster_id in cluster_ids
         }
 
-    def filter_q(self, op: str, values: List[Any]) -> Q:
+    def filter(self, queryset: QuerySet[Cluster], op: str, values: List[Any]) -> QuerySet[Cluster]:
         """只支持 IN：命中关联了其中任一运行中单据的集群"""
-        return Q(id__in=self.running_records().filter(ticket_id__in=values).values("cluster_id"))
+        return queryset.filter(id__in=self.running_records().filter(ticket_id__in=values).values("cluster_id"))
 
     def get_detail(self, cluster: Cluster, state: StateValue) -> Optional[StateDetail]:
         """运行中单据列表，以表格形式返回"""

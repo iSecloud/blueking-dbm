@@ -13,7 +13,7 @@ from datetime import datetime
 from datetime import timezone as dt_timezone
 from typing import Any, Dict, List
 
-from django.db.models import Q, QuerySet
+from django.db.models import QuerySet
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.utils.translation import gettext_lazy as _
@@ -50,6 +50,7 @@ class DBHAField(NativeStateField):
     value_type = StateValueType.BOOL.value
     default_value = True
     filterable = True
+    memory_filter = False
     writable = True
     choices = [(True, _("开启")), (False, _("屏蔽"))]
 
@@ -72,12 +73,14 @@ class DBHAField(NativeStateField):
             for cluster_id in cluster_ids
         }
 
-    def filter_q(self, op: str, values: List[Any]) -> Q:
+    def filter(self, queryset: QuerySet[Cluster], op: str, values: List[Any]) -> QuerySet[Cluster]:
         """只支持 IN。true 为开启（未屏蔽），false 为屏蔽；同时过滤 true 和 false 等于不过滤"""
-        disabled = Q(id__in=self.disabled_records().values("cluster_id"))
         if set(values) == {True, False}:
-            return Q()
-        return ~disabled if values[0] else disabled
+            return queryset
+        disabled_cluster_ids = self.disabled_records().values("cluster_id")
+        if values[0]:
+            return queryset.exclude(id__in=disabled_cluster_ids)
+        return queryset.filter(id__in=disabled_cluster_ids)
 
     def mark(self, cluster: Cluster, value: Any, extra: Any = None, operator: str = "") -> None:
         """

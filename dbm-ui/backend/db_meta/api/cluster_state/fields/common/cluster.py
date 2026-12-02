@@ -10,7 +10,7 @@ specific language governing permissions and limitations under the License.
 """
 from typing import Any, Dict, List
 
-from django.db.models import Q
+from django.db.models import QuerySet
 from django.utils.translation import gettext_lazy as _
 
 from backend.db_meta.api.cluster_state.fields.base import NativeStateField
@@ -27,6 +27,7 @@ class PhaseField(NativeStateField):
     help_text = _("集群的启用/禁用阶段，取自 Cluster.phase")
     value_type = StateValueType.ENUM.value
     filterable = True
+    memory_filter = False
     choices = ClusterPhase.get_choices()
 
     def batch_get(self, cluster_ids: List[int]) -> Dict[int, StateValue]:
@@ -34,9 +35,9 @@ class PhaseField(NativeStateField):
         phases = Cluster.objects.filter(id__in=cluster_ids).values_list("id", "phase")
         return {cluster_id: self.make_state(phase) for cluster_id, phase in phases}
 
-    def filter_q(self, op: str, values: List[Any]) -> Q:
+    def filter(self, queryset: QuerySet[Cluster], op: str, values: List[Any]) -> QuerySet[Cluster]:
         """只支持 IN"""
-        return Q(phase__in=values)
+        return queryset.filter(phase__in=values)
 
 
 class StatusField(NativeStateField):
@@ -47,6 +48,7 @@ class StatusField(NativeStateField):
     help_text = _("集群的健康状态，取自 Cluster.status")
     value_type = StateValueType.ENUM.value
     filterable = True
+    memory_filter = False
     choices = ClusterStatus.get_choices()
 
     def batch_get(self, cluster_ids: List[int]) -> Dict[int, StateValue]:
@@ -54,6 +56,6 @@ class StatusField(NativeStateField):
         statuses = Cluster.objects.filter(id__in=cluster_ids).values_list("id", "status")
         return {cluster_id: self.make_state(status) for cluster_id, status in statuses}
 
-    def filter_q(self, op: str, values: List[Any]) -> Q:
+    def filter(self, queryset: QuerySet[Cluster], op: str, values: List[Any]) -> QuerySet[Cluster]:
         """只支持 IN"""
-        return Q(status__in=values)
+        return queryset.filter(status__in=values)
