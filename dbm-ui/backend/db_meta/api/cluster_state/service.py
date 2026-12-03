@@ -10,27 +10,24 @@ specific language governing permissions and limitations under the License.
 """
 import logging
 from collections import defaultdict
-from collections.abc import Mapping
-from functools import reduce
-from operator import or_
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from django.db import transaction
 from django.db.models import QuerySet
-from django.db.models.sql.datastructures import Join
 from django.utils.translation import gettext as _
 
 from backend.db_meta.api.cluster_state.fields.base import StateField
+from backend.db_meta.api.cluster_state.observe import call_batch_get, observe, observe_step
 from backend.db_meta.api.cluster_state.registry import get_schema
-from backend.db_meta.api.cluster_state.values import StateDetail, StateValue
+from backend.db_meta.api.cluster_state.values import StateDetail, StateFilter, StateValue
 from backend.db_meta.enums import StateFilterOperator
 from backend.db_meta.exceptions import ClusterStateException
 from backend.db_meta.models import Cluster, ClusterState
 
 logger = logging.getLogger("root")
 
-# 过滤条件：(key, op, values)
-StateFilter = Tuple[str, str, List[Any]]
+# 某个集群类型的过滤计划：按 lookup 顺序排列的 [(字段, 该字段的过滤条件)]
+FilterPlan = List[Tuple[StateField, List[StateFilter]]]
 
 
 def split_lookup(lookup: str) -> Tuple[str, str]:
@@ -49,78 +46,6 @@ def to_filter_values(value: Any) -> List[Any]:
     return [value]
 
 
-class ClusterStateSet(Mapping):
-    """
-    ClusterStateService.batch_get 的返回值：{cluster_id: {key: StateValue}} 的惰性映射，用法参考 QuerySet。
-    - filter(**lookups)：追加过滤条件，返回新对象，不查询。lookup 写法同 ORM：dbha=False、capacity__gte=80、
-      running_ticket__in=[1, 2]；多个条件之间、多次 filter 之间为 AND
-    - queryset() / cluster_ids()：只执行过滤，不读取状态；列表分页用 queryset()，分页后再读取当前页
-    - 按映射取值（[]、get、items、遍历、len）：执行过滤后读取 keys 指定的字段，结果缓存
-    过滤条件和读取都在第一次取结果时执行，字段未声明、取值不合法等错误也在此时抛出。
-    能写成 SQL 的条件合并为一次查询，在内存中过滤的条件排在其后，只读取 SQL 过滤后剩下的集群
-    """
-
-    def __init__(
-        self,
-        scope: QuerySet[Cluster],
-        keys: Optional[Iterable[str]] = None,
-        strict: bool = False,
-        cluster_types: Optional[Iterable[str]] = None,
-        filters: Tuple[StateFilter, ...] = (),
-    ) -> None:
-        self._scope = scope
-        self._keys = list(keys) if keys is not None else None
-        self._strict = strict
-        self._cluster_types = list(cluster_types) if cluster_types is not None else None
-        self._filters = filters
-        self._filtered: Optional[QuerySet[Cluster]] = None
-        self._result: Optional[Dict[int, Dict[str, StateValue]]] = None
-
-    def filter(self, **lookups: Any) -> "ClusterStateSet":
-        """
-        追加状态过滤条件，返回新对象，不查询、不影响原对象
-        @param lookups: {key}[__in|__gte|__lte]=过滤值，key 为状态字段 key（不是 Cluster 模型字段）。
-            不带后缀为等值过滤，按 in 处理：dbha=False、running_ticket__in=[1, 2]、capacity__gte=80；
-            过滤值可以是原始值（True / 80）或接口参数里的字符串（"true" / "80"），多个条件之间为 AND
-        """
-        filters = tuple((*split_lookup(lookup), to_filter_values(value)) for lookup, value in lookups.items())
-        return ClusterStateSet(
-            self._scope,
-            keys=self._keys,
-            strict=self._strict,
-            cluster_types=self._cluster_types,
-            filters=self._filters + filters,
-        )
-
-    def queryset(self) -> QuerySet[Cluster]:
-        """过滤后的 Cluster queryset，不读取状态"""
-        if self._filtered is None:
-            self._filtered = ClusterStateService._apply_filters(self._scope, self._filters, self._cluster_types)
-        return self._filtered
-
-    def cluster_ids(self) -> List[int]:
-        """过滤后的集群 ID，不读取状态"""
-        return list(self.queryset().order_by().values_list("id", flat=True).distinct())
-
-    def _fetch(self) -> Dict[int, Dict[str, StateValue]]:
-        if self._result is None:
-            cluster_types = dict(self.queryset().order_by().values_list("id", "cluster_type").distinct())
-            self._result = ClusterStateService._batch_get_by_type(cluster_types, self._keys, strict=self._strict)
-        return self._result
-
-    def __getitem__(self, cluster_id: int) -> Dict[str, StateValue]:
-        return self._fetch()[cluster_id]
-
-    def __iter__(self) -> Iterator[int]:
-        return iter(self._fetch())
-
-    def __len__(self) -> int:
-        return len(self._fetch())
-
-    def __repr__(self) -> str:
-        return f"<ClusterStateSet filters={list(self._filters)} keys={self._keys}>"
-
-
 class ClusterStateService:
     """
     集群状态的统一入口，业务代码读、写、过滤集群状态都通过本类，不需要关心状态存在哪里。
@@ -128,16 +53,22 @@ class ClusterStateService:
     校验该集群类型声明了这个字段、多种集群类型按类型分组、过滤取值的校验与归一化、批量写的事务。
 
     读取与过滤（返回 StateValue，判断用 .value，不要用 .display）：
-    - batch_get(clusters, keys=None, strict=False)：一批集群（ID 列表或 Cluster queryset），返回惰性的
-      ClusterStateSet，可链式过滤：batch_get(ids).filter(dbha=False).filter(capacity__gte=80)；
-      查询次数与集群数无关。默认单个字段读取失败只记日志（列表展示用），用于业务判断时传 strict=True。
-      在内存中过滤的字段（schema 中 memory_filter 为 true）会读取范围内全部集群，调用方需限定范围
+    - batch_get(clusters, keys=None, strict=False, **lookups)：一批集群（ID 列表或 Cluster queryset），
+      返回 {cluster_id: {key: StateValue}}；传入 lookups 时只返回命中的集群，如
+      batch_get(qs, phase="online", dbha=False, capacity__gte=80)。每个条件交给对应字段的 batch_get 执行，
+      查询次数与集群数无关，但范围内的集群 ID 会全部读到内存，调用方需限定范围（如业务）。
+      默认单个字段读取失败只记日志（列表展示用），用于业务判断时传 strict=True
+    - filter_cluster_ids(clusters, **lookups)：只过滤，返回命中的集群 ID，列表接口分页前使用
     - get(cluster_id, key)：单个集群单个字段
     - get_states(cluster_id, keys=None)：单个集群的多个或全部字段
     写入：
     - mark / unmark：单个集群；bulk_mark / bulk_unmark：同一字段批量写入，任一失败整体回滚
     生命周期：
     - clear：集群下架时调用；clear_orphans：周期任务兜底清理
+
+    观测：batch_get / filter_cluster_ids / fill_states 各开一个 span，每个字段的 batch_get 一个子 span；
+    带过滤条件的调用每次输出一行 [cluster_state] 日志（范围大小、命中数、总耗时、各字段耗时与集群数变化），
+    其余调用超过 observe.SLOW_THRESHOLD_MS 或出错时输出。
 
     多个集群请用 batch_get / bulk_mark 一次处理，不要在循环里逐个调用 get / mark。
     异常统一为 ClusterStateException：集群不存在、集群类型未声明字段、取值或 extra 不合法、字段不支持写入等。
@@ -243,27 +174,56 @@ class ClusterStateService:
         keys: Optional[Iterable[str]] = None,
         strict: bool = False,
         cluster_types: Optional[Iterable[str]] = None,
-    ) -> ClusterStateSet:
+        **lookups: Any,
+    ) -> Dict[int, Dict[str, StateValue]]:
         """
-        批量读取集群状态，返回惰性的 ClusterStateSet：按 {cluster_id: {key: StateValue}} 取值，或继续 filter 过滤。
-        查询次数与集群数无关，读取和过滤都在第一次取结果时执行
+        批量读取集群状态，传入过滤条件时只返回命中的集群。查询次数与集群数无关，与字段数、过滤条件数成正比
         @param clusters: 集群范围，集群 ID 列表或 Cluster queryset（其他模型的 queryset 直接报错）。
-            有在内存中过滤的条件时会读取范围内的全部集群，调用方需限定范围
-        @param keys: 取值时读取的字段 key，为空时读取全部字段；只影响读取，不影响过滤
+            范围内的集群 ID 会全部读到内存后交给字段，调用方需限定范围
+        @param keys: 读取的字段 key，为空时读取全部字段；只影响返回哪些字段，不影响过滤
         @param strict: 为 False 时单个字段读取失败只记日志、结果中缺少该 key（列表展示用）；
             用于业务判断时传 True，读取失败直接抛出异常。过滤时读取失败总是抛出异常
-        @param cluster_types: 过滤时按哪些集群类型解释字段，不传时从 clusters 中读取。列表接口传入页面的集群类型，
-            范围内暂时没有某类集群时，过滤参数的校验结果也保持一致
+        @param cluster_types: 按哪些集群类型解释过滤条件，不传时从 clusters 中读取。列表接口传入页面的集群类型，
+            范围内暂时没有某类集群时，过滤参数的校验结果也保持一致；只在有过滤条件时生效
+        @param lookups: 过滤条件 {key}[__in|__gte|__lte]=过滤值，key 为状态字段 key（不是 Cluster 模型字段）。
+            不带后缀为等值过滤，按 in 处理：dbha=False、running_ticket__in=[1, 2]、capacity__gte=80；
+            过滤值可以是原始值（True / 80）或接口参数里的字符串（"true" / "80"）。
+            不同字段之间为 AND，按传入顺序依次执行，后一个字段只处理前面命中的集群；同一字段的多个条件一起交给字段，
+            口径由字段决定（见字段 docstring）。未声明某个 key 的集群类型不命中；所有集群类型都未声明、
+            字段不可过滤或取值不合法时抛出 ClusterStateException
+        @return: {cluster_id: {key: StateValue}}，顺序与 clusters 一致；未注册 Schema 的集群不返回
         """
-        if isinstance(clusters, QuerySet):
-            if not issubclass(clusters.model, Cluster):
-                raise ClusterStateException(
-                    message=_("batch_get 只接受 Cluster 的 queryset，当前为 {}").format(clusters.model.__name__)
-                )
-            scope = clusters
-        else:
-            scope = Cluster.objects.filter(id__in=list(clusters))
-        return ClusterStateSet(scope, keys=keys, strict=strict, cluster_types=cluster_types)
+        keys = list(keys) if keys is not None else None
+        with observe(
+            "batch_get", always_log=bool(lookups), lookups=",".join(lookups) or "-", keys=",".join(keys or ["all"])
+        ) as observation:
+            type_map = cls._resolve_scope(clusters)
+            filtered_states: Dict[int, Dict[str, StateValue]] = {}
+            if lookups:
+                filtered_states = cls._filter(type_map, lookups, cluster_types)
+                type_map = {cid: type_map[cid] for cid in type_map if cid in filtered_states}
+            result = cls._batch_get_by_type(type_map, keys, strict=strict, known_states=filtered_states)
+            observation.attributes["hits"] = len(type_map)
+            return {cluster_id: result[cluster_id] for cluster_id in type_map if cluster_id in result}
+
+    @classmethod
+    def filter_cluster_ids(
+        cls,
+        clusters: Union[Iterable[int], QuerySet[Cluster]],
+        cluster_types: Optional[Iterable[str]] = None,
+        **lookups: Any,
+    ) -> List[int]:
+        """
+        只过滤不读取其余字段，返回命中的集群 ID（顺序与 clusters 一致），列表接口分页前使用。参数含义同 batch_get，
+        区别是不要求集群注册了 Schema：没有过滤条件时原样返回范围内的全部集群
+        """
+        with observe("filter_cluster_ids", always_log=bool(lookups), lookups=",".join(lookups)) as observation:
+            type_map = cls._resolve_scope(clusters)
+            if not lookups:
+                return list(type_map)
+            matched = cls._filter(type_map, lookups, cluster_types)
+            observation.attributes["hits"] = len(matched)
+            return [cluster_id for cluster_id in type_map if cluster_id in matched]
 
     @classmethod
     def fill_states(cls, clusters: List[Dict[str, Any]]) -> None:
@@ -274,8 +234,9 @@ class ClusterStateService:
         """
         cluster_map = {cluster["id"]: cluster for cluster in clusters}
         cluster_types = {cluster["id"]: cluster["cluster_type"] for cluster in clusters}
-        for cluster_id, states in cls._batch_get_by_type(cluster_types).items():
-            cluster_map[cluster_id]["states"] = {key: state.to_dict() for key, state in states.items()}
+        with observe("fill_states", always_log=False, clusters=len(clusters)):
+            for cluster_id, states in cls._batch_get_by_type(cluster_types).items():
+                cluster_map[cluster_id]["states"] = {key: state.to_dict() for key, state in states.items()}
 
     @classmethod
     def get_detail(cls, cluster: Cluster, key: str) -> Optional[StateDetail]:
@@ -312,12 +273,18 @@ class ClusterStateService:
 
     @classmethod
     def _batch_get_by_type(
-        cls, cluster_types: Dict[int, str], keys: Optional[Iterable[str]] = None, strict: bool = False
+        cls,
+        cluster_types: Dict[int, str],
+        keys: Optional[Iterable[str]] = None,
+        strict: bool = False,
+        known_states: Optional[Dict[int, Dict[str, StateValue]]] = None,
     ) -> Dict[int, Dict[str, StateValue]]:
         """
         按集群类型分组，每个字段对同类型的一组集群调用一次 batch_get。
-        cluster_types 为 {cluster_id: cluster_type}，返回 {cluster_id: {key: StateValue}}；strict 含义见 batch_get
+        cluster_types 为 {cluster_id: cluster_type}，返回 {cluster_id: {key: StateValue}}；strict 含义见 batch_get。
+        known_states 为过滤时已读到的取值，一组集群都有某个字段的取值时直接复用，不再读取
         """
+        known_states = known_states or {}
         keys = set(keys) if keys is not None else None
         ids_by_type: Dict[str, List[int]] = defaultdict(list)
         for cluster_id, cluster_type in cluster_types.items():
@@ -333,8 +300,12 @@ class ClusterStateService:
             for key, state_field in state_fields.items():
                 if keys is not None and key not in keys:
                     continue
+                if all(key in known_states.get(cluster_id, {}) for cluster_id in cluster_ids):
+                    for cluster_id in cluster_ids:
+                        result[cluster_id][key] = known_states[cluster_id][key]
+                    continue
                 try:
-                    states = state_field.batch_get(cluster_ids)
+                    states = call_batch_get(state_field, cluster_type, cluster_ids)
                 except Exception:  # pylint: disable=broad-except
                     if strict:
                         raise
@@ -346,91 +317,75 @@ class ClusterStateService:
         return result
 
     @classmethod
-    def _apply_filters(
-        cls,
-        scope: QuerySet[Cluster],
-        filters: Tuple[StateFilter, ...],
-        cluster_types: Optional[Iterable[str]] = None,
-    ) -> QuerySet[Cluster]:
-        """
-        在 scope 上按过滤条件筛选，返回过滤后的 queryset。
-        每种集群类型各自链式执行：key 由该类型声明的字段解释，字段在上一个条件过滤后的 queryset 上继续过滤，
-        SQL 条件在前只叠加不查询，内存过滤的条件在后，只读取剩下的集群；未声明某个 key 的集群类型不命中。
-        条件全部相同（同一批字段实例、同样的取值）且不含内存过滤的集群类型合并为一个分支，用 cluster_type IN 过滤；
-        最后把各分支 OR 合并一次。常见情况下只有一个分支，没有 OR，MySQL 可以对 IN 子查询做 semijoin
-        """
-        if not filters:
-            return scope
-        if cluster_types is None:
-            cluster_types = scope.order_by().values_list("cluster_type", flat=True).distinct()
-        cluster_types = list(dict.fromkeys(cluster_types))
-        if not cluster_types:
-            return scope.none()
-
-        results = []
-        for branch_types, plans in cls._merge_branches(cls._plan_filters(cluster_types, filters)):
-            queryset = scope.filter(cluster_type__in=branch_types)
-            for state_field, op, cleaned_values in plans:
-                queryset = cls._call_filter(state_field, queryset, op, cleaned_values)
-            results.append(queryset)
-        return reduce(or_, results) if results else scope.none()
-
-    @classmethod
-    def _merge_branches(
-        cls, type_plans: Dict[str, List[Tuple[StateField, str, List[Any]]]]
-    ) -> List[Tuple[List[str], List[Tuple[StateField, str, List[Any]]]]]:
-        """
-        条件全部相同的集群类型合并为一个分支，返回 [(cluster_types, plans)]。
-        继承同一个 Schema 父类的集群类型共用字段实例，过滤条件相同时合并；含内存过滤的不合并，
-        因为字段的 batch_get 约定每次只读取同一集群类型
-        """
-        branches: Dict[Tuple[Any, ...], Tuple[List[str], List[Tuple[StateField, str, List[Any]]]]] = {}
-        for cluster_type, plans in type_plans.items():
-            if any(state_field.memory_filter for state_field, _op, _values in plans):
-                signature: Tuple[Any, ...] = (cluster_type,)
+    def _resolve_scope(cls, clusters: Union[Iterable[int], QuerySet[Cluster]]) -> Dict[int, str]:
+        """集群范围转为 {cluster_id: cluster_type}，顺序与 clusters 一致；不是 Cluster 的 queryset 时抛出异常"""
+        if isinstance(clusters, QuerySet) and not issubclass(clusters.model, Cluster):
+            raise ClusterStateException(
+                message=_("batch_get 只接受 Cluster 的 queryset，当前为 {}").format(clusters.model.__name__)
+            )
+        with observe_step("scope") as step:
+            if isinstance(clusters, QuerySet):
+                # 调用方的 queryset 可能已分页或 join 出重复行，不能追加 distinct，由 dict 去重
+                type_map = dict(clusters.values_list("id", "cluster_type"))
             else:
-                signature = tuple((id(state_field), op, tuple(values)) for state_field, op, values in plans)
-            branches.setdefault(signature, ([], plans))[0].append(cluster_type)
-        return list(branches.values())
+                cluster_ids = list(clusters)
+                found = dict(Cluster.objects.filter(id__in=cluster_ids).values_list("id", "cluster_type"))
+                type_map = {cluster_id: found[cluster_id] for cluster_id in cluster_ids if cluster_id in found}
+            step.detail = str(len(type_map))
+        return type_map
 
     @classmethod
-    def _call_filter(
-        cls, state_field: StateField, queryset: QuerySet[Cluster], op: str, values: List[Any]
-    ) -> QuerySet[Cluster]:
-        """调用字段的 filter 并校验返回值：必须是在 queryset 上过滤的 Cluster queryset，且不能新增 join"""
-        joins = cls._count_joins(queryset)
-        filtered = state_field.filter(queryset, op, values)
-        if not isinstance(filtered, QuerySet) or not issubclass(filtered.model, Cluster):
-            raise ClusterStateException(
-                message=_("状态字段 {} 的 filter 必须返回在 queryset 上过滤后的 Cluster queryset").format(state_field.key)
-            )
-        if cls._count_joins(filtered) > joins:
-            raise ClusterStateException(
-                message=_(
-                    "状态字段 {} 的 filter 关联了其他表，join 会放大行数、产生重复集群，"
-                    '请改写为 queryset.filter(id__in=XXX.objects.filter(...).values("cluster_id"))'
-                ).format(state_field.key)
-            )
-        return filtered
+    def _filter(
+        cls, type_map: Dict[int, str], lookups: Dict[str, Any], cluster_types: Optional[Iterable[str]] = None
+    ) -> Dict[int, Dict[str, StateValue]]:
+        """
+        按过滤条件筛选，返回命中的集群及过滤时读到的取值 {cluster_id: {key: StateValue}}。
+        每种集群类型各自执行：按 lookup 顺序逐个字段调用 batch_get(剩余集群, 该字段的条件)，
+        返回结果中的集群才进入下一个字段，剩余为空时提前结束；未声明某个 key 的集群类型不命中
+        """
+        scope_types = list(dict.fromkeys(cluster_types if cluster_types is not None else type_map.values()))
+        if not scope_types:
+            return {}
+        type_plans = cls._plan_filters(scope_types, lookups)
 
-    @staticmethod
-    def _count_joins(queryset: QuerySet[Cluster]) -> int:
-        """queryset 中 join 的表数，子查询内部的 join 不计入"""
-        return sum(isinstance(alias, Join) for alias in queryset.query.alias_map.values())
+        ids_by_type: Dict[str, List[int]] = defaultdict(list)
+        for cluster_id, cluster_type in type_map.items():
+            ids_by_type[cluster_type].append(cluster_id)
+
+        result: Dict[int, Dict[str, StateValue]] = {}
+        for cluster_type, cluster_ids in ids_by_type.items():
+            if cluster_type not in type_plans:
+                continue
+            states_by_cluster: Dict[int, Dict[str, StateValue]] = defaultdict(dict)
+            remaining = cluster_ids
+            for state_field, state_filters in type_plans[cluster_type]:
+                states = call_batch_get(state_field, cluster_type, remaining, state_filters)
+                remaining = [cluster_id for cluster_id in remaining if cluster_id in states]
+                for cluster_id in remaining:
+                    states_by_cluster[cluster_id][state_field.key] = states[cluster_id]
+                if not remaining:
+                    break
+            for cluster_id in remaining:
+                result[cluster_id] = states_by_cluster[cluster_id]
+        return result
 
     @classmethod
-    def _plan_filters(
-        cls, cluster_types: List[str], filters: Tuple[StateFilter, ...]
-    ) -> Dict[str, List[Tuple[StateField, str, List[Any]]]]:
+    def _plan_filters(cls, cluster_types: List[str], lookups: Dict[str, Any]) -> Dict[str, FilterPlan]:
         """
-        校验全部过滤条件并按集群类型排好执行顺序，返回 {cluster_type: [(state_field, op, cleaned_values)]}，
-        未声明其中某个 key 的集群类型不出现在结果中。先校验完再执行，避免内存过滤读到一半才发现参数错误；
-        内存过滤的条件排在 SQL 条件之后。所有集群类型都未声明、字段不可过滤或取值不合法时抛出 ClusterStateException
+        校验全部过滤条件并按集群类型生成过滤计划，同一字段的多个 lookup（如 capacity__gte 与 capacity__lte）合并为一组，
+        每个操作符最多一个（{key} 与 {key}__in 同为 in，不能同时传）。
+        未声明其中某个 key 的集群类型不出现在结果中。先校验完再执行，避免读到一半才发现参数错误；
+        所有集群类型都未声明、字段不可过滤、操作符重复或取值不合法时抛出 ClusterStateException
         """
-        type_plans: Dict[str, Optional[List[Tuple[StateField, str, List[Any]]]]] = {
-            cluster_type: [] for cluster_type in cluster_types
-        }
-        for key, op, values in filters:
+        lookups_by_key: Dict[str, List[Tuple[str, List[Any]]]] = defaultdict(list)
+        for lookup, value in lookups.items():
+            key, op = split_lookup(lookup)
+            if any(op == existing_op for existing_op, _values in lookups_by_key[key]):
+                raise ClusterStateException(message=_("状态字段 {} 的过滤操作 {} 重复").format(key, op))
+            lookups_by_key[key].append((op, to_filter_values(value)))
+
+        type_plans: Dict[str, Optional[FilterPlan]] = {cluster_type: [] for cluster_type in cluster_types}
+        for key, key_lookups in lookups_by_key.items():
             declared = False
             for cluster_type in cluster_types:
                 schema = get_schema(cluster_type)
@@ -440,17 +395,16 @@ class ClusterStateService:
                     continue
                 if not state_field.filterable:
                     raise ClusterStateException(message=_("状态字段 {} 不支持过滤").format(key))
-                cleaned_values = state_field.clean_filter_values(op, values)
+                state_filters = [
+                    StateFilter(op=op, values=state_field.clean_filter_values(op, values))
+                    for op, values in key_lookups
+                ]
                 declared = True
                 if type_plans[cluster_type] is not None:
-                    type_plans[cluster_type].append((state_field, op, cleaned_values))
+                    type_plans[cluster_type].append((state_field, state_filters))
             if not declared:
                 raise ClusterStateException(message=_("集群类型 {} 未声明状态字段 {}").format(cluster_types, key))
-        return {
-            cluster_type: sorted(plans, key=lambda plan: plan[0].memory_filter)
-            for cluster_type, plans in type_plans.items()
-            if plans is not None
-        }
+        return {cluster_type: plans for cluster_type, plans in type_plans.items() if plans is not None}
 
     @classmethod
     def _group_by_field(cls, key: str, cluster_ids: Iterable[int]) -> List[Tuple[StateField, List[Cluster]]]:

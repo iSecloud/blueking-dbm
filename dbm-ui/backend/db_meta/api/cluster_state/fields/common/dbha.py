@@ -11,7 +11,7 @@ specific language governing permissions and limitations under the License.
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone as dt_timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from django.db.models import QuerySet
 from django.utils import timezone
@@ -19,7 +19,7 @@ from django.utils.dateparse import parse_datetime
 from django.utils.translation import gettext_lazy as _
 
 from backend.db_meta.api.cluster_state.fields.base import NativeStateField
-from backend.db_meta.api.cluster_state.values import StateValue
+from backend.db_meta.api.cluster_state.values import StateFilter, StateValue
 from backend.db_meta.enums import StateValueType
 from backend.db_meta.exceptions import ClusterStateException
 from backend.db_meta.models import Cluster, ClusterDBHAExt
@@ -50,7 +50,6 @@ class DBHAField(NativeStateField):
     value_type = StateValueType.BOOL.value
     default_value = True
     filterable = True
-    memory_filter = False
     writable = True
     choices = [(True, _("开启")), (False, _("屏蔽"))]
 
@@ -59,8 +58,11 @@ class DBHAField(NativeStateField):
         """屏蔽未过期的记录；过期记录由 DBHA 拉取实例的接口定期清理，这里按 end_time 判断"""
         return ClusterDBHAExt.objects.filter(end_time__gte=timezone.now())
 
-    def batch_get(self, cluster_ids: List[int]) -> Dict[int, StateValue]:
-        """一次查询读取整页集群的屏蔽记录，detail 为屏蔽起止时间"""
+    def batch_get(self, cluster_ids: List[int], filters: Optional[List[StateFilter]] = None) -> Dict[int, StateValue]:
+        """
+        一次查询读取屏蔽记录，detail 为屏蔽起止时间。只支持 IN：true 为开启（未屏蔽），false 为屏蔽，
+        读出后在内存中过滤（屏蔽记录只有这批集群中被屏蔽的少数几行）
+        """
         records = self.disabled_records().filter(cluster_id__in=cluster_ids)
         details = {
             record.cluster_id: DBHADisabledDetail(
@@ -68,19 +70,11 @@ class DBHAField(NativeStateField):
             )
             for record in records
         }
-        return {
+        states = {
             cluster_id: self.make_state(cluster_id not in details, detail=details.get(cluster_id))
             for cluster_id in cluster_ids
         }
-
-    def filter(self, queryset: QuerySet[Cluster], op: str, values: List[Any]) -> QuerySet[Cluster]:
-        """只支持 IN。true 为开启（未屏蔽），false 为屏蔽；同时过滤 true 和 false 等于不过滤"""
-        if set(values) == {True, False}:
-            return queryset
-        disabled_cluster_ids = self.disabled_records().values("cluster_id")
-        if values[0]:
-            return queryset.exclude(id__in=disabled_cluster_ids)
-        return queryset.filter(id__in=disabled_cluster_ids)
+        return self.filter_states(states, filters)
 
     def mark(self, cluster: Cluster, value: Any, extra: Any = None, operator: str = "") -> None:
         """

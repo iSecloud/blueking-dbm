@@ -13,7 +13,8 @@ from typing import Any, Dict, List, Mapping
 from django.db.models import QuerySet
 from django.utils.translation import gettext as _
 
-from backend.db_meta.api.cluster_state.service import ClusterStateService
+from backend.db_meta.api.cluster_state.fields.base import RESERVED_FIELD_KEYS
+from backend.db_meta.api.cluster_state.service import ClusterStateService, split_lookup
 from backend.db_meta.exceptions import ClusterStateException
 from backend.db_meta.models import Cluster
 from backend.exceptions import ValidationError
@@ -28,7 +29,7 @@ def collect_state_filters(params: Mapping[str, Any]) -> Dict[str, str]:
 
 def parse_state_lookups(state_filters: Dict[str, str]) -> Dict[str, List[str]]:
     """
-    列表接口的 state__* 参数转为 ClusterStateSet.filter 的 lookup：
+    列表接口的 state__* 参数转为 ClusterStateService.filter_cluster_ids 的 lookup：
     state__{key}=a,b -> {"{key}": ["a", "b"]}，state__{key}__gte=80 -> {"{key}__gte": ["80"]}；
     取值按逗号拆分，校验与归一化由状态框架完成
     """
@@ -43,10 +44,17 @@ def filter_by_states(
 ) -> QuerySet[Cluster]:
     """
     在 queryset 范围内按 state__* 参数过滤集群，多个参数之间 AND，校验失败转为 ValidationError。
-    含内存过滤的字段时会读取 queryset 范围内的集群，应在其他过滤条件之后调用
+    会把 queryset 范围内的集群 ID 读到内存，应在其他过滤条件之后调用
     """
+    if not state_filters:
+        return queryset
     lookups = parse_state_lookups(state_filters)
+    # 字段名不会与参数名重名（Schema 定义时已校验），这里出现的是非法参数，避免被当作 batch_get 的参数
+    reserved = sorted({split_lookup(lookup)[0] for lookup in lookups} & RESERVED_FIELD_KEYS)
+    if reserved:
+        raise ValidationError(_("状态过滤参数不合法: 不存在状态字段 {}").format(reserved))
     try:
-        return ClusterStateService.batch_get(queryset, cluster_types=cluster_types).filter(**lookups).queryset()
+        cluster_ids = ClusterStateService.filter_cluster_ids(queryset, cluster_types=cluster_types, **lookups)
     except ClusterStateException as err:
         raise ValidationError(_("状态过滤参数不合法: {}").format(err.message))
+    return queryset.filter(id__in=cluster_ids)

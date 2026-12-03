@@ -9,16 +9,19 @@ an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express o
 specific language governing permissions and limitations under the License.
 """
 
+import inspect
 import logging
 import re
 from dataclasses import asdict, fields, is_dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple, Type
+from functools import reduce
+from operator import and_
+from typing import Any, Dict, List, Optional, Set, Tuple, Type
 
-from django.db.models import QuerySet
+from django.db.models import Q
 from django.utils.translation import gettext as _
 
-from backend.db_meta.api.cluster_state.values import StateDetail, StateValue
+from backend.db_meta.api.cluster_state.values import StateDetail, StateFilter, StateValue
 from backend.db_meta.enums import DrillDownType, StateFilterOperator, StateSource, StateStorageType, StateValueType
 from backend.db_meta.exceptions import ClusterStateException
 from backend.db_meta.models import Cluster, ClusterState
@@ -26,6 +29,8 @@ from backend.db_meta.models import Cluster, ClusterState
 logger = logging.getLogger("root")
 
 FIELD_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+# 过滤条件以 key=取值 传给 ClusterStateService.batch_get / filter_cluster_ids，key 不能与其参数名重名
+RESERVED_FIELD_KEYS = {"clusters", "keys", "strict", "cluster_types"}
 # 与 ClusterState.state_str_value 的长度一致
 STR_VALUE_MAX_LENGTH = 256
 # Stored 字段批量写入时每条 SQL 的行数
@@ -48,9 +53,7 @@ class StateField:
     平台字段（会被多个组件挂载、或在组件外的代码中读写的字段）应在类上声明 key，
     调用方写 ClusterStateService.mark(cluster_id, CapacityField.key, ...)，不手写字符串。
     可覆盖的方法：
-    - batch_get：批量读取。Native 必须实现，Stored 已实现
-    - filter：过滤条件。Native 默认在内存中匹配 batch_get 的取值，判断规则能写成 SQL 时覆盖；Stored 已实现
-    - match_value：Native 内存过滤时单个取值的匹配规则，默认规则不合适时覆盖
+    - batch_get：批量读取，同时负责过滤（传入 filters 时只返回命中的集群）。Native 必须实现，Stored 已实现
     - mark / unmark：写入与清除。需要写入的 Native 实现，Stored 已实现
     - bulk_mark / bulk_unmark：批量写入，默认逐个调用 mark / unmark，一般不需要覆盖
     - get_detail：下钻内容。声明了 drilldown_type 时必须实现
@@ -79,10 +82,8 @@ class StateField:
     choices: List[Tuple[Any, str]] = []
     # 默认值。Stored 字段没有行时即为默认值；为 None 表示没有默认值，没有行时视为"未采集"
     default_value: Any = None
-    # 是否支持列表过滤
+    # 是否支持过滤，为 True 时 batch_get 必须处理 filters
     filterable: bool = False
-    # 是否在内存中过滤，Stored 固定为 False；可过滤的 Native 字段必须显式声明，见 NativeStateField
-    memory_filter: Optional[bool] = False
     # 是否允许通过前端开关接口写入；内部服务调用 ClusterStateService 写入不受此限制
     writable: bool = False
     # 单元格下钻类型，见 DrillDownType；为 None 表示不可下钻。
@@ -98,41 +99,58 @@ class StateField:
                 raise TypeError(f"{self.__class__.__name__} got an unexpected attribute: {attr}")
             setattr(self, attr, value)
 
-    def batch_get(self, cluster_ids: List[int]) -> Dict[int, StateValue]:
+    def batch_get(self, cluster_ids: List[int], filters: Optional[List[StateFilter]] = None) -> Dict[int, StateValue]:
         """
-        批量读取一批集群的状态，要用固定次数的查询读完，不要逐个集群查询。
-        @param cluster_ids: 同一集群类型的一批集群 ID，列表展示时为一页，内存过滤时为过滤范围内的全部集群
-        @return: {cluster_id: StateValue}，每个传入且存在的集群都要有值，
-            没有数据时返回 make_state(default_value) 或 make_state(None)
-        """
-        raise NotImplementedError
-
-    def filter(self, queryset: QuerySet[Cluster], op: str, values: List[Any]) -> QuerySet[Cluster]:
-        """
-        在 queryset 上继续过滤，返回满足条件的集群，判断口径必须与 batch_get 一致。Native 默认在内存中过滤，Stored 已实现。
-
-        只允许两种写法，生成的条件都能走索引，且一个集群最多一行：
-        - Cluster 自身的列：queryset.filter(phase__in=values)
-        - 其他表的非相关子查询：queryset.filter / exclude(id__in=XXX.objects.filter(...).values("cluster_id"))，
-          子查询内部可以自由 join；任意条件都可以改写为 id__in=Cluster.objects.filter(原条件).values("id")
-        不要这样写（评审时逐条检查）：
-        - 另起 Cluster.objects：会丢掉调用方的范围，必须基于传入的 queryset
-        - 经关联关系 join，如 queryset.filter(storageinstance__status=...)：一对多会产生重复集群，
-          多个分支 OR 合并时还会提升为 LEFT JOIN 作用于全部集群；框架检测到新增 join 时直接报错
-        - 相关子查询（Exists / OuterRef）：外层每行执行一次
-        - 在一个字段内用 OR 拼接多个子查询：MySQL 无法转为 semijoin
-        - 对列使用函数、icontains、JSON 查询：无法使用索引
-        - 在 filter 中读取范围内的集群（list(queryset)、batch_get）却声明 memory_filter = False
-        评审时还需确认子查询的过滤列有索引，并对生成的 SQL 执行 EXPLAIN，不应出现 DEPENDENT SUBQUERY 或大表 type=ALL。
-
-        @param queryset: 当前已过滤的集群，Cluster queryset，其中的集群都声明了本字段（SQL 过滤时可能包含多种
-            共用本字段实例的集群类型，内存过滤时只有一种），已叠加调用方的范围条件（如业务、其他列表筛选）和排在前面的状态过滤条件
-        @param op: 过滤操作符，StateFilterOperator 的值：in / gte / lte，只会是 supported_operators 中的一种
-        @param values: 过滤值，已按 value_type 校验与归一化（如 "true" 已转为 True，"80" 已转为 80）；
-            in 为取值列表，命中其中任一即可，gte / lte 只有一个值
-        @return: 在 queryset 上过滤后的 Cluster queryset
+        批量读取一批集群的状态，要用固定次数的查询读完，不要逐个集群查询；传入 filters 时同时负责过滤。
+        过滤的判断口径（多个条件之间、多个取值之间是 AND 还是 OR）由字段决定，写在子类 docstring 中；
+        在 SQL 中过滤还是读出后在内存中过滤也由字段决定，内存过滤可直接用 filter_states。
+        框架不校验返回结果，filterable = True 却忽略 filters 时过滤会静默失效
+        @param cluster_ids: 同一集群类型的一批集群 ID。列表展示时为一页；过滤时为调用方范围内、
+            且已通过前面状态过滤条件的全部集群，范围大小由调用方保证
+        @param filters: 过滤条件，为空时不过滤；只有 filterable = True 的字段会收到，条件已校验并归一化，见 StateFilter。
+            每个操作符最多一个，建议与 match_filters 口径一致：in 的多个取值之间 OR，不同操作符之间 AND（gte + lte 为区间）
+        @return: {cluster_id: StateValue}。不过滤时每个传入且存在的集群都要有值，没有数据时返回
+            make_state(default_value) 或 make_state(None)；过滤时只返回命中的集群，取值与不过滤时一致
         """
         raise NotImplementedError
+
+    def match_filters(self, value: Any, filters: List[StateFilter]) -> bool:
+        """
+        内存过滤的通用判断，batch_get 可选用，口径不合适时字段自行实现：
+        多个条件之间 AND；in 为取值属于过滤值之一，MULTI 为与过滤值有交集；未采集（None）不命中任何条件
+        @param value: 某个集群读出的 StateValue.value
+        @param filters: batch_get 收到的过滤条件
+        """
+        if value is None:
+            return False
+        for state_filter in filters:
+            op, values = state_filter.op, state_filter.values
+            if op == StateFilterOperator.IN:
+                matched = (
+                    any(item in values for item in value)
+                    if self.value_type == StateValueType.MULTI
+                    else value in values
+                )
+            elif op == StateFilterOperator.GTE:
+                matched = value >= values[0]
+            elif op == StateFilterOperator.LTE:
+                matched = value <= values[0]
+            else:
+                raise ClusterStateException(message=_("状态字段 {} 不支持过滤操作 {}").format(self.key, op))
+            if not matched:
+                return False
+        return True
+
+    def filter_states(
+        self, states: Dict[int, StateValue], filters: Optional[List[StateFilter]]
+    ) -> Dict[int, StateValue]:
+        """
+        按 match_filters 在内存中过滤读取结果，filters 为空时原样返回；batch_get 读出全部取值后在末尾调用即可：
+        return self.filter_states(states, filters)
+        """
+        if not filters:
+            return states
+        return {cluster_id: state for cluster_id, state in states.items() if self.match_filters(state.value, filters)}
 
     def get_detail(self, cluster: Cluster, state: StateValue) -> Optional[StateDetail]:
         """
@@ -191,7 +209,7 @@ class StateField:
 
     def clean_filter_values(self, op: str, values: List[Any]) -> List[Any]:
         """
-        校验过滤操作符和取值并逐个归一化，结果可直接传给 filter；不合法时抛出 ClusterStateException。
+        校验过滤操作符和取值并逐个归一化，结果用于构造 StateFilter；不合法时抛出 ClusterStateException。
         取值可以是 True / 80，也可以是接口参数里的 "true" / "80"；范围操作符只能有一个值
         """
         if op not in self.supported_operators:
@@ -273,7 +291,6 @@ class StateField:
             "choices": [{"value": value, "label": str(label)} for value, label in self.choices],
             "default_value": self.default_value,
             "filterable": self.filterable,
-            "memory_filter": self.filterable and self.memory_filter,
             "writable": self.writable,
             "drilldown_type": self.drilldown_type,
             "source": self.source,
@@ -284,12 +301,12 @@ class StateField:
         errors: List[str] = []
         if not FIELD_KEY_PATTERN.match(self.key or ""):
             errors.append(f"key '{self.key}' must match {FIELD_KEY_PATTERN.pattern}")
+        if self.key in RESERVED_FIELD_KEYS or "__" in (self.key or ""):
+            errors.append(f"key '{self.key}' is reserved or contains '__', conflicts with filter lookups")
         if self.value_type not in StateValueType.get_values():
             errors.append(f"invalid value_type '{self.value_type}'")
         if self.value_type == StateValueType.ENUM and not self.choices:
             errors.append(f"value_type '{self.value_type}' requires choices")
-        if self.filterable and type(self).filter is StateField.filter:
-            errors.append("filterable field must implement filter")
         if self.drilldown_type is not None:
             if self.drilldown_type not in DrillDownType.get_values():
                 errors.append(f"invalid drilldown_type '{self.drilldown_type}'")
@@ -304,67 +321,24 @@ class NativeStateField(StateField):
 
     实现要求：
     - batch_get 必须实现，见 StateField.batch_get 的约定
-    - filterable = True 时，判断规则能写成非相关子查询就覆盖 filter，在 queryset 上继续 filter / exclude，
-      读取和过滤的判断口径要一致，建议抽一个返回 queryset 的方法共用，如 DBHAField.disabled_records；
-      写不成（需要在内存中拼装多张表的数据）时不覆盖 filter，默认读取 batch_get 的取值后在内存中匹配，
-      调用方需限定集群范围，因此能写成 SQL 时不要依赖默认实现
-    - memory_filter = True, 默认实现了内存过滤。memory_filter = False，说明开发者覆写了 filter 函数，实现了ORM(SQL 过滤)
+    - filterable = True 时 batch_get 必须声明并处理 filters 参数（未声明时实例化即报错），两种写法任选：
+      在 SQL 中过滤，如 PhaseField 按条件叠加 queryset.filter(phase__in=...)；
+      读出全部取值后在内存中过滤，末尾 return self.filter_states(states, filters)，如 DBHAField
     - 需要写入时实现 mark / unmark，优先委托给原表已有的写入方法（如 Cluster.disable_dbha），保留原有副作用
     - 原表在其他应用中时在方法内延迟 import，避免 db_meta 反向依赖导致循环引用（如 RunningTicketField）
     MULTI（多值）只允许 Native 字段使用，元素不是字符串时需覆盖 normalize_value
     """
 
     source = StateSource.NATIVE.value
-    # 可过滤时必须声明 True / False，None 表示未声明
-    memory_filter: Optional[bool] = None
 
     def __init__(self, **kwargs: Any) -> None:
-        """可过滤的字段必须声明 memory_filter，且声明 False 时必须覆盖 filter"""
+        """可过滤的字段，batch_get 必须声明 filters 参数"""
         super().__init__(**kwargs)
-        if not self.filterable:
-            return
-        # 判定 memory_filter 的声明
-        if self.memory_filter is None:
+        if self.filterable and "filters" not in inspect.signature(type(self).batch_get).parameters:
             raise TypeError(
-                f"{self.__class__.__name__}: filterable NativeStateField must declare memory_filter, "
-                f"False if filter only returns SQL conditions, True if it reads clusters in memory"
+                f"{self.__class__.__name__}: filterable NativeStateField must handle filters in batch_get, "
+                f"declare batch_get(self, cluster_ids, filters=None)"
             )
-        # memory_filter 为 False，说明是SQL过滤，但还走的默认内存过滤，判错
-        if self.memory_filter is False and type(self).filter is NativeStateField.filter:
-            raise TypeError(
-                f"{self.__class__.__name__}: memory_filter = False requires overriding filter with SQL conditions"
-            )
-
-    def filter(self, queryset: QuerySet[Cluster], op: str, values: List[Any]) -> QuerySet[Cluster]:
-        """
-        默认在内存中过滤：读取 queryset 范围内全部集群的取值，逐个用 match_value 匹配，返回 queryset 中命中的集群。
-        调用时立即查询，范围大小由调用方保证，使用时声明 memory_filter = True。判断规则能写成 SQL 时应覆盖本方法，
-        如 queryset.filter(id__in=xxx.values("cluster_id"))，此时不会立即查询，声明 memory_filter = False；
-        不要用 OR 拼接两个子查询，MySQL 无法转为 semijoin。参数含义见 StateField.filter
-        """
-        cluster_ids = list(queryset.order_by().values_list("id", flat=True).distinct())
-        states = self.batch_get(cluster_ids)
-        matched = [cluster_id for cluster_id in cluster_ids if self.match_value(states[cluster_id].value, op, values)]
-        return queryset.filter(id__in=matched)
-
-    def match_value(self, value: Any, op: str, values: List[Any]) -> bool:
-        """
-        内存过滤时单个取值是否满足条件，默认规则不合适时覆盖（如 MULTI 需要全部包含）
-        @param value: 某个集群 batch_get 读出的 StateValue.value；MULTI 为列表，未采集为 None（不命中任何条件）
-        @param op: 过滤操作符，同 StateField.filter
-        @param values: 过滤值，同 StateField.filter；in 为取值属于 values，MULTI 为与 values 有交集
-        """
-        if value is None:
-            return False
-        if op == StateFilterOperator.IN:
-            if self.value_type == StateValueType.MULTI:
-                return any(item in values for item in value)
-            return value in values
-        if op == StateFilterOperator.GTE:
-            return value >= values[0]
-        if op == StateFilterOperator.LTE:
-            return value <= values[0]
-        raise ClusterStateException(message=_("状态字段 {} 不支持过滤操作 {}").format(self.key, op))
 
     def check(self) -> List[str]:
         """额外校验必须实现 batch_get"""
@@ -384,6 +358,8 @@ class StoredStateField(StateField):
     - 没有声明 default_value 时，没有行表示"未采集"，读取结果的 value 为 None
     - 需要随取值保存附带信息时声明 extra_class（dataclass）：写入的 extra 按其校验，读出为 StateValue.detail；
       给 extra_class 新增属性时要带默认值，读取时会忽略已不存在的旧 key
+    过滤：全部在 SQL 中完成，口径同 match_filters：in 的多个取值之间 OR，不同操作符之间 AND，
+    如 capacity__gte=60, capacity__lte=90 为区间；不支持"两端"（≤10 或 ≥90）这类 OR 查询
     不支持 MULTI；STR / ENUM 取值不超过 256 字符。数据由业务方通过 ClusterStateService.mark / bulk_mark 写入
     """
 
@@ -442,48 +418,38 @@ class StoredStateField(StateField):
             logger.warning("cluster state %s load extra failed: %s, extra=%s", self.key, err, extra)
             return None
 
-    def batch_get(self, cluster_ids: List[int]) -> Dict[int, StateValue]:
-        """一次查询读取整页集群，没有行的集群取默认值"""
+    def batch_get(self, cluster_ids: List[int], filters: Optional[List[StateFilter]] = None) -> Dict[int, StateValue]:
+        """
+        读取取值，没有行的集群取默认值。过滤口径同 match_filters，全部在 SQL 中完成：
+        - 默认值不满足条件：没有行的集群不会命中，只查满足条件的行，一次查询
+        - 默认值满足条件：没有行的集群也命中，另查一次不满足条件的集群 ID 并排除，两次查询
+        """
         records = ClusterState.objects.filter(cluster_id__in=cluster_ids, state_key=self.key)
+        default_hit = not filters or self.match_filters(self.default_value, filters)
+        excluded_ids: Set[int] = set()
+        if filters:
+            condition = reduce(and_, [self.filter_q(state_filter) for state_filter in filters])
+            if default_hit:
+                excluded_ids = set(records.exclude(condition).values_list("cluster_id", flat=True))
+            records = records.filter(condition)
+
         states = {
             record.cluster_id: self.make_state(
                 self.from_db_value(record), detail=self.load_extra(record.extra), updated_at=record.update_at
             )
             for record in records
         }
-        for cluster_id in cluster_ids:
-            if cluster_id not in states:
-                states[cluster_id] = self.make_state(self.default_value)
+        if default_hit:
+            for cluster_id in cluster_ids:
+                if cluster_id not in states and cluster_id not in excluded_ids:
+                    states[cluster_id] = self.make_state(self.default_value)
         return states
 
-    def filter(self, queryset: QuerySet[Cluster], op: str, values: List[Any]) -> QuerySet[Cluster]:
-        """
-        稀疏存储下的过滤。没有行的集群取值为默认值，按默认值是否满足条件分两种写法：
-        1. 默认值不满足：只命中有行且行内值满足条件的集群 -> id IN (满足条件的行)
-        2. 默认值满足：没有行的集群也命中，等价于"不存在不满足条件的行" -> id NOT IN (不满足条件的行)
-        两种写法都只有一个非相关子查询，MySQL 可转为 semijoin / antijoin；不要用 OR 拼接两个子查询，否则无法转换
-        """
-        records = ClusterState.objects.filter(state_key=self.key)
-        if op == StateFilterOperator.IN:
-            lookup = {f"{self.value_column}__in": [self.to_db_value(value) for value in values]}
-        else:
-            lookup = {f"{self.value_column}__{op}": self.to_db_value(values[0])}
-
-        if self.default_matches(op, values):
-            return queryset.exclude(id__in=records.exclude(**lookup).values("cluster_id"))
-        return queryset.filter(id__in=records.filter(**lookup).values("cluster_id"))
-
-    def default_matches(self, op: str, values: List[Any]) -> bool:
-        """默认值是否满足过滤条件"""
-        if self.default_value is None:
-            return False
-        if op == StateFilterOperator.IN:
-            return self.default_value in values
-        if op == StateFilterOperator.GTE:
-            return self.default_value >= values[0]
-        if op == StateFilterOperator.LTE:
-            return self.default_value <= values[0]
-        raise ClusterStateException(message=_("状态字段 {} 不支持过滤操作 {}").format(self.key, op))
+    def filter_q(self, state_filter: StateFilter) -> Q:
+        """单个过滤条件作用于 ClusterState 行的查询条件"""
+        if state_filter.op == StateFilterOperator.IN:
+            return Q(**{f"{self.value_column}__in": [self.to_db_value(value) for value in state_filter.values]})
+        return Q(**{f"{self.value_column}__{state_filter.op}": self.to_db_value(state_filter.values[0])})
 
     def mark(self, cluster: Cluster, value: Any, extra: Any = None, operator: str = "") -> None:
         """写入状态，幂等；extra 为 extra_class 实例或同结构的 dict；取值等于默认值且没有 extra 时删除行"""

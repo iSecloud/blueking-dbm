@@ -8,25 +8,27 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 """
+import logging
 import random
 from dataclasses import dataclass
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 import pytest
-from django.db.models import Q
 
 from backend.db_meta.api.cluster_state import (
     ClusterStateSchema,
     ClusterStateService,
     CommonClusterStateSchema,
+    observe,
     register_state_schema,
     registry,
 )
 from backend.db_meta.api.cluster_state.checks import check_cluster_state_schemas
 from backend.db_meta.api.cluster_state.fields import CapacityField, PhaseField
-from backend.db_meta.api.cluster_state.fields.base import NativeStateField, StateField, StoredStateField
+from backend.db_meta.api.cluster_state.fields.base import NativeStateField, StoredStateField
 from backend.db_meta.api.cluster_state.filters import filter_by_states
 from backend.db_meta.api.cluster_state.schemas.mysql import MySQLHAStateSchema
+from backend.db_meta.api.cluster_state.values import StateFilter
 from backend.db_meta.enums import ClusterType, DrillDownType, StateValueType
 from backend.db_meta.exceptions import ClusterStateException
 from backend.db_meta.models import Cluster, ClusterState, Machine
@@ -125,6 +127,12 @@ class TestSchema:
 
             class BadSchema(ClusterStateSchema):
                 get_fields = DemoSwitchField()
+
+    def test_reserved_field_names(self):
+        # 过滤条件以 kwargs 传给 ClusterStateService.batch_get，字段名不能与其参数名重名或包含 __
+        for name in ["clusters", "keys", "strict", "cluster_types", "demo__switch"]:
+            with pytest.raises(TypeError, match="must not be one of"):
+                type("ReservedSchema", (ClusterStateSchema,), {name: DemoSwitchField()})
 
 
 class TestStoredField(StateFieldTestCase):
@@ -252,7 +260,7 @@ class TestStoredField(StateFieldTestCase):
         assert "states" not in cluster_infos[1]
 
 
-def raise_read_error(self, cluster_ids):
+def raise_read_error(self, cluster_ids, filters=None):
     raise RuntimeError("read failed")
 
 
@@ -300,14 +308,23 @@ class TestServiceRead:
         states = ClusterStateService.batch_get(ids)
         assert set(states) == set(ids)
         assert all("usage" not in item and "switch" in item for item in states.values())
-        # batch_get 惰性执行，取结果时才读取
         with pytest.raises(RuntimeError):
-            dict(ClusterStateService.batch_get(ids, strict=True))
+            ClusterStateService.batch_get(ids, strict=True)
+        # 过滤时读取失败总是抛出异常，不会当作不命中
+        with pytest.raises(RuntimeError):
+            ClusterStateService.batch_get(ids, usage__gte=60)
+
+    def test_batch_get_keeps_scope_order(self, clusters):
+        ids = [cluster.id for cluster in reversed(clusters)]
+        assert list(ClusterStateService.batch_get(ids)) == ids
+        assert list(ClusterStateService.batch_get(Cluster.objects.filter(id__in=ids).order_by("-id"))) == sorted(
+            ids, reverse=True
+        )
 
 
 def filter_ids(clusters, cluster_types=None, **lookups) -> Set[int]:
     cluster_ids = [cluster.id for cluster in clusters]
-    return set(ClusterStateService.batch_get(cluster_ids, cluster_types=cluster_types).filter(**lookups).cluster_ids())
+    return set(ClusterStateService.filter_cluster_ids(cluster_ids, cluster_types=cluster_types, **lookups))
 
 
 class TestServiceFilter:
@@ -344,102 +361,69 @@ class TestServiceFilter:
             with pytest.raises(ClusterStateException):
                 filter_ids(clusters, **lookups)
 
-    def test_chain_filter_and_read(self, clusters):
-        ClusterStateService.mark(clusters[0].id, "switch", True)
-        ClusterStateService.mark(clusters[1].id, "switch", True)
-        ClusterStateService.mark(clusters[0].id, "usage", 90)
+    def test_batch_get_with_filters(self, clusters):
+        c0, c1, c2 = clusters
+        ClusterStateService.mark(c0.id, "switch", True)
+        ClusterStateService.mark(c1.id, "switch", True)
+        ClusterStateService.mark(c0.id, "usage", 90)
         ids = [cluster.id for cluster in clusters]
 
-        states = ClusterStateService.batch_get(ids, keys=["switch"]).filter(switch=True).filter(usage__gte=80)
-        assert set(states) == {clusters[0].id}
-        assert set(states[clusters[0].id]) == {"switch"}
-        # filter 返回新对象，不影响原对象
-        base = ClusterStateService.batch_get(ids)
-        assert set(base.filter(switch=True).cluster_ids()) == {clusters[0].id, clusters[1].id}
-        assert set(base) == set(ids)
+        states = ClusterStateService.batch_get(ids, keys=["switch"], switch=True, usage__gte=80)
+        assert set(states) == {c0.id}
+        # keys 只影响返回的字段，过滤条件中的 usage 不返回
+        assert set(states[c0.id]) == {"switch"}
+        assert set(ClusterStateService.batch_get(ids, switch=True)) == {c0.id, c1.id}
+        assert set(ClusterStateService.batch_get(Cluster.objects.filter(id__in=ids), switch=False)) == {c2.id}
 
-        queryset = ClusterStateService.batch_get(Cluster.objects.filter(id__in=ids)).filter(switch=False).queryset()
-        assert set(queryset.values_list("id", flat=True)) == {clusters[2].id}
+    def test_stored_lookups_combined(self, clusters):
+        c0, c1, c2 = clusters
+        for cluster, usage in [(c0, 50), (c1, 90), (c2, 100)]:
+            ClusterStateService.mark(cluster.id, "usage", usage)
+        # in 的取值之间 OR，不同操作符之间 AND
+        assert filter_ids(clusters, usage__in=[50, 100]) == {c0.id, c2.id}
+        assert filter_ids(clusters, usage__gte=60, usage__lte=95) == {c1.id}
+        assert filter_ids(clusters, usage__in=[50, 90], usage__gte=60) == {c1.id}
+        assert filter_ids(clusters, usage__gte=95, usage__lte=60) == set()
+        with pytest.raises(ClusterStateException, match="重复"):
+            filter_ids(clusters, usage=50, usage__in=[90])
 
     def test_filter_empty_scope(self, clusters):
-        assert ClusterStateService.batch_get([]).filter(switch=True).cluster_ids() == []
-        assert dict(ClusterStateService.batch_get([])) == {}
+        assert ClusterStateService.filter_cluster_ids([], switch=True) == []
+        assert ClusterStateService.batch_get([]) == {}
+        assert ClusterStateService.batch_get([], switch=True) == {}
+
+    def test_sliced_queryset_scope(self, clusters):
+        ClusterStateService.mark(clusters[0].id, "switch", True)
+        page = Cluster.objects.filter(id__in=[cluster.id for cluster in clusters]).order_by("id")[:2]
+        assert set(ClusterStateService.batch_get(page, switch=False)) == {clusters[1].id}
 
     def test_batch_get_rejects_non_cluster_queryset(self, clusters):
         with pytest.raises(ClusterStateException, match="Machine"):
             ClusterStateService.batch_get(Machine.objects.all())
 
-    def test_same_conditions_merged_into_one_branch(self, clusters, bk_biz_id):
-        single = create_cluster(ClusterType.TenDBSingle.value, bk_biz_id, phase="offline")
-        scope = Cluster.objects.filter(bk_biz_id=bk_biz_id)
-        one = ClusterStateService.batch_get(scope).filter(phase__in=["online", "offline"]).queryset()
-        three = ClusterStateService.batch_get(scope).filter(phase="offline", status="normal", phase__in=["offline"])
-        # TenDBHA 与 TenDBSingle 共用 CommonClusterStateSchema 的字段实例，条件相同时合并为一个分支，没有 OR
-        for queryset in [one, three.queryset()]:
-            sql = str(queryset.query)
-            assert " OR " not in sql and sql.count("`bk_biz_id` =") == 1
-        assert set(one.values_list("id", flat=True)) == {*[c.id for c in clusters], single.id}
-        assert three.cluster_ids() == [single.id]
-
-    def test_different_fields_or_once(self, clusters, bk_biz_id, monkeypatch):
-        class SingleSchema(CommonClusterStateSchema):
-            phase = PhaseField()
-
-        monkeypatch.setitem(registry._schema_registry, ClusterType.TenDBSingle.value, SingleSchema)
-        single = create_cluster(ClusterType.TenDBSingle.value, bk_biz_id, phase="offline")
-        states = ClusterStateService.batch_get(Cluster.objects.filter(bk_biz_id=bk_biz_id))
-        two = states.filter(phase__in=["online", "offline"], status="normal")
-        # 字段实例不同时各自一个分支，最后 OR 合并一次，范围条件按分支数出现，不随条件数翻倍
-        assert str(two.queryset().query).count("`bk_biz_id` =") == 2
-        assert set(two.cluster_ids()) == {*[c.id for c in clusters], single.id}
-
-    def test_filter_must_not_join(self, clusters, monkeypatch):
-        class JoinPhaseField(PhaseField):
-            def filter(self, queryset, op, values):
-                return queryset.filter(storageinstance__status="running")
-
-        class SubqueryPhaseField(PhaseField):
-            def filter(self, queryset, op, values):
-                return queryset.filter(id__in=Cluster.objects.filter(storageinstance__status="running").values("id"))
-
-        for field, ok in [(JoinPhaseField(), False), (SubqueryPhaseField(), True)]:
-            schema = type("JoinSchema", (DemoSchema,), {"phase": field})
-            monkeypatch.setitem(registry._schema_registry, ClusterType.TenDBHA.value, schema)
-            if ok:
-                assert filter_ids(clusters, phase="online") == set()
-            else:
-                with pytest.raises(ClusterStateException, match="id__in"):
-                    filter_ids(clusters, phase="online")
-
-    def test_filter_must_return_cluster_queryset(self, clusters, monkeypatch):
-        class ReturnsQField(PhaseField):
-            def filter(self, queryset, op, values):
-                return Q(phase__in=values)
-
-        class BadSchema(DemoSchema):
-            phase = ReturnsQField()
-
-        monkeypatch.setitem(registry._schema_registry, ClusterType.TenDBHA.value, BadSchema)
-        with pytest.raises(ClusterStateException, match="phase"):
-            filter_ids(clusters, phase="online")
+    def test_list_filter_rejects_reserved_names(self, clusters):
+        queryset = Cluster.objects.filter(id__in=[cluster.id for cluster in clusters])
+        for state_filters in [{"state__strict": "true"}, {"state__keys__in": "switch"}]:
+            with pytest.raises(ValidationError, match="不存在状态字段"):
+                filter_by_states(queryset, [ClusterType.TenDBHA.value], state_filters)
 
 
 class DemoScoreField(NativeStateField):
-    """不覆盖 filter 的 Native 字段，在内存中过滤；取值来自 scores，未登记的集群为未采集"""
+    """读出后用 filter_states 在内存中过滤的 Native 字段；取值来自 scores，未登记的集群为未采集"""
 
     name = "demo score"
     value_type = StateValueType.NUMBER.value
     filterable = True
-    memory_filter = True
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.scores: Dict[int, int] = {}
-        self.read_calls: List[List[int]] = []
+        self.read_calls: List[Tuple[List[int], Optional[List[StateFilter]]]] = []
 
-    def batch_get(self, cluster_ids):
-        self.read_calls.append(sorted(cluster_ids))
-        return {cluster_id: self.make_state(self.scores.get(cluster_id)) for cluster_id in cluster_ids}
+    def batch_get(self, cluster_ids, filters=None):
+        self.read_calls.append((sorted(cluster_ids), filters))
+        states = {cluster_id: self.make_state(self.scores.get(cluster_id)) for cluster_id in cluster_ids}
+        return self.filter_states(states, filters)
 
 
 class DemoTagsField(NativeStateField):
@@ -450,111 +434,149 @@ class DemoTagsField(NativeStateField):
     default_value = []
     choices = [("a", "a"), ("b", "b"), ("c", "c")]
     filterable = True
-    memory_filter = True
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.tags: Dict[int, List[str]] = {}
 
-    def batch_get(self, cluster_ids):
-        return {cluster_id: self.make_state(self.tags.get(cluster_id, [])) for cluster_id in cluster_ids}
+    def batch_get(self, cluster_ids, filters=None):
+        states = {cluster_id: self.make_state(self.tags.get(cluster_id, [])) for cluster_id in cluster_ids}
+        return self.filter_states(states, filters)
 
 
-class MemorySchema(DemoSchema):
+class NativeSchema(DemoSchema):
     score = DemoScoreField()
     tags = DemoTagsField()
 
 
 @pytest.fixture
-def memory_clusters(monkeypatch, bk_biz_id):
-    schemas = {**registry.get_registered_schemas(), ClusterType.TenDBHA.value: MemorySchema}
+def native_clusters(monkeypatch, bk_biz_id):
+    schemas = {**registry.get_registered_schemas(), ClusterType.TenDBHA.value: NativeSchema}
     monkeypatch.setattr(registry, "_schema_registry", schemas)
     monkeypatch.setattr(registry, "_schema_conflicts", [])
-    MemorySchema.score.scores, MemorySchema.score.read_calls, MemorySchema.tags.tags = {}, [], {}
+    NativeSchema.score.scores, NativeSchema.score.read_calls, NativeSchema.tags.tags = {}, [], {}
     return [create_cluster(ClusterType.TenDBHA.value, bk_biz_id) for _ in range(3)]
 
 
-class TestMemoryFilter:
-    def test_memory_filter_flag(self):
-        assert MemorySchema.score.memory_filter and MemorySchema.score.check() == []
-        # Stored 字段固定为 False，SQL 过滤的 Native 字段显式声明 False
-        assert not DemoSchema.switch.memory_filter
-        assert not DemoSchema.phase.memory_filter
-        assert MemorySchema.score.to_schema()["memory_filter"] is True
-        assert DemoSchema.switch.to_schema()["memory_filter"] is False
-        # 不可过滤的字段不对外声明内存过滤
-        assert DemoSchema.level.to_schema()["memory_filter"] is False
-
-    def test_memory_filter_must_be_declared(self):
-        class Undeclared(NativeStateField):
+class TestNativeFilter:
+    def test_filterable_batch_get_must_accept_filters(self):
+        class IgnoreFilters(NativeStateField):
             value_type = StateValueType.BOOL.value
             filterable = True
 
-        class SQLFilter(Undeclared):
-            def filter(self, queryset, op, values):
-                return queryset.filter(phase__in=values)
+            def batch_get(self, cluster_ids):
+                return {}
 
-        # 可过滤却未声明、声明 False 却使用默认的内存过滤，实例化（Schema 定义）时报错
-        for field_cls, kwargs, keyword in [
-            (Undeclared, {}, "must declare memory_filter"),
-            (SQLFilter, {}, "must declare memory_filter"),
-            (Undeclared, {"memory_filter": False}, "requires overriding filter"),
-            (NativeStateField, {"filterable": True}, "must declare memory_filter"),
-        ]:
-            with pytest.raises(TypeError, match=keyword):
-                field_cls(**kwargs)
-        assert Undeclared(memory_filter=True).memory_filter is True
-        assert SQLFilter(memory_filter=False).memory_filter is False
-        # 不可过滤的字段不需要声明
-        assert Undeclared(filterable=False).memory_filter is None
+        # 可过滤却没有声明 filters 参数，实例化（Schema 定义）时报错
+        with pytest.raises(TypeError, match="filters"):
+            IgnoreFilters()
+        with pytest.raises(TypeError, match="filters"):
 
-    def test_number(self, memory_clusters):
-        c0, c1, c2 = memory_clusters
-        MemorySchema.score.scores = {c0.id: 50, c1.id: 90}
-        assert filter_ids(memory_clusters, score__gte=60) == {c1.id}
-        assert filter_ids(memory_clusters, score__lte="60") == {c0.id}
-        assert filter_ids(memory_clusters, score=90) == {c1.id}
+            class BadSchema(ClusterStateSchema):
+                ignore = IgnoreFilters()
+
+        # 不可过滤的字段不需要 filters 参数
+        assert IgnoreFilters(filterable=False).batch_get([1]) == {}
+
+    def test_number(self, native_clusters):
+        c0, c1, c2 = native_clusters
+        NativeSchema.score.scores = {c0.id: 50, c1.id: 90}
+        assert filter_ids(native_clusters, score__gte=60) == {c1.id}
+        assert filter_ids(native_clusters, score__lte="60") == {c0.id}
+        assert filter_ids(native_clusters, score=90) == {c1.id}
         # 未采集（None）不命中任何条件
-        assert filter_ids(memory_clusters, score__in=[50, 90]) == {c0.id, c1.id}
+        assert filter_ids(native_clusters, score__in=[50, 90]) == {c0.id, c1.id}
 
-    def test_multi(self, memory_clusters):
-        c0, c1, c2 = memory_clusters
-        MemorySchema.tags.tags = {c0.id: ["a", "b"], c1.id: ["c"]}
-        assert filter_ids(memory_clusters, tags="a") == {c0.id}
-        assert filter_ids(memory_clusters, tags__in=["b", "c"]) == {c0.id, c1.id}
+    def test_multi(self, native_clusters):
+        c0, c1, c2 = native_clusters
+        NativeSchema.tags.tags = {c0.id: ["a", "b"], c1.id: ["c"]}
+        assert filter_ids(native_clusters, tags="a") == {c0.id}
+        assert filter_ids(native_clusters, tags__in=["b", "c"]) == {c0.id, c1.id}
         with pytest.raises(ClusterStateException):
-            filter_ids(memory_clusters, tags="x")
+            filter_ids(native_clusters, tags="x")
 
-    def test_memory_filter_runs_after_sql(self, memory_clusters):
-        c0, c1, c2 = memory_clusters
+    def test_filters_passed_to_batch_get(self, native_clusters):
+        ids = sorted(cluster.id for cluster in native_clusters)
+        filter_ids(native_clusters, score__gte="60", score__lte=95)
+        # 同一字段的多个条件一次交给 batch_get，取值已归一化
+        assert NativeSchema.score.read_calls == [(ids, [StateFilter("gte", [60]), StateFilter("lte", [95])])]
+
+    def test_fields_narrow_in_lookup_order(self, native_clusters):
+        c0, c1, c2 = native_clusters
         ClusterStateService.mark(c0.id, "switch", True)
         ClusterStateService.mark(c1.id, "switch", True)
-        MemorySchema.score.scores = {cluster.id: 90 for cluster in memory_clusters}
-        # 内存过滤的条件写在前面，也在 SQL 条件之后执行，只读取 SQL 过滤后剩下的集群
-        assert filter_ids(memory_clusters, score__gte=60, switch=True) == {c0.id, c1.id}
-        assert MemorySchema.score.read_calls == [sorted([c0.id, c1.id])]
+        NativeSchema.score.scores = {cluster.id: 90 for cluster in native_clusters}
+        # switch 在前：score 只处理 switch 命中的集群
+        assert filter_ids(native_clusters, switch=True, score__gte=60) == {c0.id, c1.id}
+        assert [ids for ids, _filters in NativeSchema.score.read_calls] == [sorted([c0.id, c1.id])]
+        # score 在前：score 处理范围内的全部集群
+        NativeSchema.score.read_calls = []
+        assert filter_ids(native_clusters, score__gte=60, switch=True) == {c0.id, c1.id}
+        assert [ids for ids, _filters in NativeSchema.score.read_calls] == [sorted(c.id for c in native_clusters)]
 
-    def test_lazy_and_cached(self, memory_clusters):
-        MemorySchema.score.scores = {memory_clusters[0].id: 90}
-        states = ClusterStateService.batch_get([cluster.id for cluster in memory_clusters]).filter(score__gte=60)
-        assert MemorySchema.score.read_calls == []
-        assert states.cluster_ids() == [memory_clusters[0].id]
-        assert states.cluster_ids() == [memory_clusters[0].id]
-        assert len(MemorySchema.score.read_calls) == 1
+    def test_stop_when_nothing_left(self, native_clusters):
+        assert filter_ids(native_clusters, switch=True, score__gte=60) == set()
+        assert NativeSchema.score.read_calls == []
 
-    def test_validate_before_reading(self, memory_clusters):
+    def test_reuse_states_read_in_filter(self, native_clusters):
+        c0, c1, c2 = native_clusters
+        NativeSchema.score.scores = {c0.id: 90, c1.id: 50}
+        states = ClusterStateService.batch_get(
+            [c.id for c in native_clusters], keys=["score", "switch"], score__gte=60
+        )
+        assert {cluster_id: item["score"].value for cluster_id, item in states.items()} == {c0.id: 90}
+        assert set(states[c0.id]) == {"score", "switch"}
+        # 过滤时读到的 score 直接复用，不再读取
+        assert len(NativeSchema.score.read_calls) == 1
+
+    def test_validate_before_reading(self, native_clusters):
         with pytest.raises(ClusterStateException):
-            filter_ids(memory_clusters, score__gte=60, switch="maybe")
-        assert MemorySchema.score.read_calls == []
+            filter_ids(native_clusters, score__gte=60, switch="maybe")
+        assert NativeSchema.score.read_calls == []
 
-    def test_list_filter(self, memory_clusters):
-        c0, c1, c2 = memory_clusters
-        MemorySchema.score.scores = {c0.id: 50, c1.id: 90}
-        queryset = Cluster.objects.filter(id__in=[cluster.id for cluster in memory_clusters])
+    def test_list_filter(self, native_clusters):
+        c0, c1, c2 = native_clusters
+        NativeSchema.score.scores = {c0.id: 50, c1.id: 90}
+        queryset = Cluster.objects.filter(id__in=[cluster.id for cluster in native_clusters])
         filtered = filter_by_states(queryset, [ClusterType.TenDBHA.value], {"state__score__gte": "60"})
         assert set(filtered.values_list("id", flat=True)) == {c1.id}
         with pytest.raises(ValidationError):
             filter_by_states(queryset, [ClusterType.TenDBHA.value], {"state__score__gte": "60,70"})
+
+
+def observe_logs(caplog, action: str) -> List[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[cluster_state] {action} ")]
+
+
+class TestObserve:
+    def test_filter_logs_every_step(self, native_clusters, caplog):
+        c0, c1, c2 = native_clusters
+        ClusterStateService.mark(c0.id, "switch", True)
+        NativeSchema.score.scores = {c0.id: 90}
+        with caplog.at_level(logging.INFO):
+            filter_ids(native_clusters, switch=True, score__gte=60)
+        [line] = observe_logs(caplog, "filter_cluster_ids")
+        assert "lookups=switch,score__gte hits=1" in line
+        assert "scope 3 " in line and "switch@tendbha 3->1 " in line and "score@tendbha 1->1 " in line
+
+    def test_read_logs_only_when_slow(self, native_clusters, caplog, monkeypatch):
+        ids = [cluster.id for cluster in native_clusters]
+        with caplog.at_level(logging.INFO):
+            ClusterStateService.batch_get(ids)
+        assert observe_logs(caplog, "batch_get") == []
+
+        monkeypatch.setattr(observe, "SLOW_THRESHOLD_MS", 0)
+        with caplog.at_level(logging.INFO):
+            ClusterStateService.batch_get(ids, keys=["score"])
+        [line] = observe_logs(caplog, "batch_get")
+        assert "lookups=- keys=score hits=3" in line and "score@tendbha 3->3 " in line
+
+    def test_error_is_logged(self, native_clusters, caplog, monkeypatch):
+        monkeypatch.setattr(DemoScoreField, "batch_get", raise_read_error)
+        with caplog.at_level(logging.INFO), pytest.raises(RuntimeError):
+            filter_ids(native_clusters, score__gte=60)
+        [line] = observe_logs(caplog, "filter_cluster_ids")
+        assert "error=RuntimeError" in line and "score@tendbha 3->error=RuntimeError" in line
 
 
 class TestChecks:
@@ -580,10 +602,6 @@ class TestChecks:
         class EnumWithoutChoices(StoredStateField):
             value_type = StateValueType.ENUM.value
 
-        class FilterableWithoutFilter(StateField):
-            value_type = StateValueType.BOOL.value
-            filterable = True
-
         class BadDrillDown(NativeStateField):
             value_type = StateValueType.BOOL.value
             drilldown_type = "UNKNOWN"
@@ -598,13 +616,16 @@ class TestChecks:
             (NativeWithoutBatchGet, "batch_get"),
             (NotDataclassExtra, "dataclass"),
             (EnumWithoutChoices, "choices"),
-            (FilterableWithoutFilter, "must implement filter"),
             (BadDrillDown, "invalid drilldown_type"),
             (DrillDownWithoutDetail, "get_detail"),
         ]:
             state_field = field_cls()
             state_field.key = "demo"
             assert any(keyword in error for error in state_field.check()), field_cls.__name__
+
+        reserved = DemoSwitchField()
+        reserved.key = "strict"
+        assert any("reserved" in error for error in reserved.check())
 
     def test_duplicated_registration(self, monkeypatch):
         monkeypatch.setattr(registry, "_schema_registry", {})
